@@ -10,6 +10,9 @@ from practice.intake import get_loaded_offer, init_loaded_offers, load_offer
 from practice.receipts import get_local_result, init_local_results, outcome_response
 from practice.reveal import reveal
 from practice.surrender import surrender_offer
+from review.practice import (finalize_review, init_review_loads, load_review,
+                             practice_save_draft, review_state)
+from review.state import PendingReview
 
 
 @contextmanager
@@ -65,11 +68,12 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
             self.send_json(404, {'status': 'not_found', 'error': exc.args[0]})
         except FileExistsError as exc:
             self.send_json(409, {'status': 'conflict', 'error': str(exc)})
+        except PendingReview as exc:
+            self.send_json(202, exc.document)
         except ValueError as exc:
             self.send_json(422, {'status': 'invalid', 'error': str(exc)})
         else:
             self.send_json(200, result)
-
 
 def _read_result(db, attempt_id, offer_id):
     get_loaded_offer(db, attempt_id, offer_id)
@@ -89,6 +93,10 @@ class PracticeRequestHandler(JsonRequestHandler):
             '/reveal': send_reveal,
             '/result': partial(_read_result, db),
             '/surrender': send_surrender,
+            '/answer-review/load': partial(load_review, db, self.server.desk_id),
+            '/answer-review/draft': partial(practice_save_draft, db),
+            '/answer-review/state': partial(review_state, db),
+            '/answer-review/finalize': partial(finalize_review, db),
         }
 
 
@@ -96,6 +104,7 @@ def serve_practice(db_path, desk_id, port=8081):
     with open_database(db_path) as db:
         init_loaded_offers(db)
         init_local_results(db)
+        init_review_loads(db)
     server = ThreadingHTTPServer(('127.0.0.1', port), PracticeRequestHandler)
     server.db_path = db_path
     server.desk_id = desk_id

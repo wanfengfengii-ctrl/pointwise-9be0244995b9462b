@@ -25,6 +25,9 @@ def issue(db, attempt_id, offer_id, desk_id, options):
             return {'status': 'issued', 'ticket': asdict(existing)}
         if progress.answered:
             raise FileExistsError('attempt_answered')
+        from review.state import is_review_attempt
+        if is_review_attempt(db, attempt_id):
+            raise FileExistsError('answer_review_in_progress')
         if any(outcome is None for _, outcome in read_attempt_offers(db, attempt_id)):
             raise FileExistsError('unsettled_offer_exists')
         attempt = progress.attempt

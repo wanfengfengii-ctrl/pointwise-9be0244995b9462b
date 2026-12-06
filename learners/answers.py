@@ -38,6 +38,9 @@ def answer(db, attempt_id, answer_id):
             if answer_id != original.answer_id:
                 raise FileExistsError('answer_already_fixed')
             return original
+        from review.state import is_review_attempt
+        if is_review_attempt(db, attempt_id):
+            raise FileExistsError('answer_review_in_progress')
         edition = get_edition(db, attempt.edition_id)
         if answer_id not in edition.answers:
             raise ValueError('answer_outside_edition')

@@ -4,6 +4,7 @@ from dataclasses import asdict
 from functools import partial
 from http.client import HTTPException
 from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from closeout.retrieve import lookup
@@ -17,6 +18,10 @@ from lessons.publication import publish
 from lessons.seed import seed_lessons
 from lessons.validation import check_publication
 from practice.http import JsonRequestHandler, open_database
+from review.drafts import init_review_drafts
+from review.state import PendingReview
+from review.teacher import (confirm_review, init_review_sessions, open_review,
+                            read_review, teacher_save_draft)
 from teacher.issue import issue
 from teacher.online import hint, init_online_requests
 from teacher.returns import init_returns, reconcile_offer, return_offer
@@ -29,18 +34,28 @@ class PracticeClient:
         self.base = f'http://127.0.0.1:{port}'
         self.timeout = timeout
 
+    def _post(self, path, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        request = Request(self.base + path, data=body,
+                          headers={'Content-Type': 'application/json'})
+        opener = build_opener(ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=self.timeout) as response:
+                return response.status, json.load(response)
+        except HTTPError as exc:
+            try:
+                return exc.code, json.load(exc)
+            except (ValueError, OSError):
+                return None, None
+        except (OSError, HTTPException, ValueError, RecursionError):
+            return None, None
+
     def _consult(self, path, offer):
         if offer.desk_id != self.desk_id:
             return None
-        body = json.dumps({'attempt_id': offer.attempt_id, 'offer_id': offer.offer_id}).encode('utf-8')
-        request = Request(self.base + path, data=body, headers={'Content-Type': 'application/json'})
-        try:
-            opener = build_opener(ProxyHandler({}))
-            with opener.open(request, timeout=self.timeout) as response:
-                result = json.load(response)
-        except (OSError, HTTPException, ValueError, RecursionError):
-            return None
-        if isinstance(result, dict) and result.get('status') == 'resolved':
+        status, result = self._post(path, {
+            'attempt_id': offer.attempt_id, 'offer_id': offer.offer_id})
+        if status == 200 and isinstance(result, dict) and result.get('status') == 'resolved':
             return result.get('outcome')
         return None
 
@@ -49,6 +64,24 @@ class PracticeClient:
 
     def surrender(self, offer):
         return self._consult('/surrender', offer)
+
+    def review_state(self, attempt_id):
+        status, result = self._post('/answer-review/state', {'attempt_id': attempt_id})
+        if status == 200 and isinstance(result, dict) and 'rev' in result:
+            return result
+        return None
+
+    def review_finalize(self, attempt_id, request_id, practice_rev):
+        status, result = self._post('/answer-review/finalize', {
+            'attempt_id': attempt_id, 'request_id': request_id,
+            'practice_rev': practice_rev})
+        if status == 200 and isinstance(result, dict) and 'rev' in result:
+            return result
+        if status == 409 and isinstance(result, dict):
+            raise FileExistsError(result.get('error', 'review_conflict'))
+        if status == 422 and isinstance(result, dict):
+            raise ValueError(result.get('error', 'review_invalid'))
+        raise PendingReview('practice_unavailable')
 
 
 def _document(operation, *args, **kwargs):
@@ -85,6 +118,16 @@ class TeacherRequestHandler(JsonRequestHandler):
         def surrender(attempt_id, offer_id, request_id):
             return return_offer(db, attempt_id, offer_id, request_id, practice.surrender)
 
+        def open_answer_review(attempt_id, desk_id):
+            return open_review(db, attempt_id, desk_id, practice.desk_id)
+
+        def read_answer_review(attempt_id):
+            return read_review(db, attempt_id, practice.review_state)
+
+        def confirm_answer_review(attempt_id, request_id, teacher_rev, practice_rev, selected_side):
+            return confirm_review(db, attempt_id, request_id, teacher_rev, practice_rev,
+                                  selected_side, practice.review_finalize)
+
         return {
             '/seed': partial(seed_lessons, db),
             '/draft/save': _as_document(partial(save_draft, db)),
@@ -102,6 +145,10 @@ class TeacherRequestHandler(JsonRequestHandler):
             '/answer': _as_document(partial(answer, db)),
             '/seal': partial(seal, db),
             '/lookup': partial(lookup, db),
+            '/answer-review/open': open_answer_review,
+            '/answer-review/draft': partial(teacher_save_draft, db),
+            '/answer-review/read': read_answer_review,
+            '/answer-review/confirm': confirm_answer_review,
         }
 
 
@@ -115,6 +162,8 @@ def serve_teacher(db_path, practice, port=8080):
         init_online_requests(db)
         init_returns(db)
         init_summaries(db)
+        init_review_sessions(db)
+        init_review_drafts(db)
     server = ThreadingHTTPServer(('127.0.0.1', port), TeacherRequestHandler)
     server.db_path = db_path
     server.practice = practice

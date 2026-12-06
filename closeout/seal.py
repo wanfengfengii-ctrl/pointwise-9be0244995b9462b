@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from closeout.intake import collect_closeout_inputs
 from closeout.reconcile import reconcile_closeout
 from learners.progress import require_answered_attempt
+from review.state import is_review_attempt
+from review.teacher import get_confirmation_receipt
 from teacher.status import reserve_number
 
 
@@ -15,6 +17,7 @@ class LessonSummary:
     edition_id: str
     answer: dict
     hints: list[dict]
+    answer_review: dict | None = None
 
 
 def init_summaries(db):
@@ -41,6 +44,8 @@ def seal(db, attempt_id, request_id):
     with db:
         db.execute('BEGIN IMMEDIATE')
         progress = require_answered_attempt(db, attempt_id)
+        if is_review_attempt(db, attempt_id) and get_confirmation_receipt(db, attempt_id) is None:
+            raise FileExistsError('answer_review_unconfirmed')
         bound_number, original = _record(db, attempt_id)
         if bound_number is not None:
             if bound_number != request_id:
@@ -53,9 +58,14 @@ def seal(db, attempt_id, request_id):
             response = {'status': 'pending', 'offers': check.pending}
         else:
             attempt = progress.attempt
+            review_receipt = (get_confirmation_receipt(db, attempt_id)
+                              if is_review_attempt(db, attempt_id) else None)
             summary = LessonSummary(attempt_id, request_id, attempt.learner_id, attempt.edition_id,
-                                    asdict(progress.answer), check.hints)
-            response = {'status': 'sealed', 'summary': asdict(summary)}
+                                    asdict(progress.answer), check.hints, review_receipt)
+            document = asdict(summary)
+            if review_receipt is None:
+                document.pop('answer_review')
+            response = {'status': 'sealed', 'summary': document}
         db.execute('''INSERT INTO summaries VALUES (?, ?, ?)
             ON CONFLICT(attempt_id) DO UPDATE SET response = excluded.response''',
             (attempt_id, request_id, json.dumps(response, ensure_ascii=False)))
